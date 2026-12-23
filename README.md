@@ -15,6 +15,9 @@ Crie um arquivo `.env` na raiz durante o desenvolvimento:
 
 ```text
 DISCORD_TOKEN=seu_token_aqui
+# Opcional: canal fixo para os dois drops automáticos diários.
+# Sem ele, o bot procura um canal com "drop" ou "carta" no nome.
+AUTO_DROP_CHANNEL_ID=mirb-bot
 ```
 
 O código-fonte fica em `src/` e a compilação é gerada em `dist/`.

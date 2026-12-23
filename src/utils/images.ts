@@ -77,6 +77,10 @@ export const rarityWeights = {
   supremo: 0.8
 };
 
+// Mantém as chances de raridade intactas e dá somente uma vantagem leve às
+// cartas ainda ausentes do álbum do jogador.
+export const NEW_CARD_WEIGHT_MULTIPLIER = 1.35;
+
 function pickRarityByWeight(): Rarity {
   const entries = Object.entries(rarityWeights); 
   const total = entries.reduce((acc, [, w]) => acc + w, 0);
@@ -2450,7 +2454,11 @@ export const cardsPool: Card[] = [
     },
 ];
 
-export function drawUniqueCards(qtd: number, pool: Card[] = cardsPool): Card[] {
+export function drawUniqueCards(
+  qtd: number,
+  pool: Card[] = cardsPool,
+  ownedCardIds: ReadonlySet<string> = new Set()
+): Card[] {
   if (qtd > pool.length) {
     throw new Error('Quantidade maior que o número de cartas disponíveis.');
   }
@@ -2476,7 +2484,7 @@ export function drawUniqueCards(qtd: number, pool: Card[] = cardsPool): Card[] {
       );
 
       if (list.length > 0) {
-        chosen = list[Math.floor(Math.random() * list.length)];
+        chosen = pickCardWithAlbumBias(list, ownedCardIds);
         break;
       }
 
@@ -2486,7 +2494,7 @@ export function drawUniqueCards(qtd: number, pool: Card[] = cardsPool): Card[] {
     if (!chosen) {
       const remaining = pool.filter((c) => !usedIds.has(c.id));
       if (remaining.length === 0) break;
-      chosen = remaining[Math.floor(Math.random() * remaining.length)];
+      chosen = pickCardWithAlbumBias(remaining, ownedCardIds);
     }
 
     usedIds.add(chosen.id);
@@ -2494,4 +2502,19 @@ export function drawUniqueCards(qtd: number, pool: Card[] = cardsPool): Card[] {
   }
 
   return result;
+}
+
+function pickCardWithAlbumBias(cards: Card[], ownedCardIds: ReadonlySet<string>) {
+  const totalWeight = cards.reduce(
+    (total, card) => total + (ownedCardIds.has(card.id) ? 1 : NEW_CARD_WEIGHT_MULTIPLIER),
+    0
+  );
+  let roll = Math.random() * totalWeight;
+
+  for (const card of cards) {
+    roll -= ownedCardIds.has(card.id) ? 1 : NEW_CARD_WEIGHT_MULTIPLIER;
+    if (roll < 0) return card;
+  }
+
+  return cards[cards.length - 1]!;
 }

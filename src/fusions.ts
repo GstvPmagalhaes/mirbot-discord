@@ -162,11 +162,8 @@ export function fuseCards(cards: Card[], recipe: FusionRecipe): FusionResult {
     return { success: false, missingIds };
   }
 
+  // As cartas continuam sendo exigidas, mas permanecem no álbum/inventário.
   const nextInventory = [...cards];
-  for (const componentId of recipe.componentIds) {
-    const index = nextInventory.findIndex((card) => card.id === componentId);
-    nextInventory.splice(index, 1);
-  }
   const awardedCard = recipe.results[Math.floor(Math.random() * recipe.results.length)];
   if (!awardedCard) {
     throw new Error(`Fusão sem recompensa configurada: ${recipe.id}`);

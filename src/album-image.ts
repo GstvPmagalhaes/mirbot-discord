@@ -73,7 +73,6 @@ const MAX_CACHED_CARD_PANELS = 512;
 const renderedCardCache = new Map<string, Promise<Buffer>>();
 const renderedCardPanelCache = new Map<string, Promise<Buffer>>();
 const renderedPageCache = new Map<string, Promise<Buffer>>();
-let lockedCardCache: Promise<Buffer> | undefined;
 
 export function isAlbumFilter(value: string): value is AlbumFilter {
   return albumFilters.some((filter) => filter.value === value);
@@ -187,18 +186,15 @@ function countCards(cards: Card[]) {
 }
 
 async function renderAlbumCard(entry: AlbumEntry): Promise<Buffer> {
-  if (entry.count === 0) {
-    lockedCardCache ??= createLockedCard();
-    return lockedCardCache;
-  }
-
-  const panelCacheKey = `${entry.card.id}:${entry.count}`;
+  const panelCacheKey = `${entry.card.id}:${entry.count === 0 ? 'locked' : entry.count}`;
   const cached = getCachedValue(renderedCardPanelCache, panelCacheKey);
   if (cached) return cached;
 
   const rendering = (async () => {
     const art = await getRenderedCard(entry.card);
-    return composeOwnedCard(entry, art);
+    return entry.count === 0
+      ? composeLockedCard(entry.card, art)
+      : composeOwnedCard(entry, art);
   })().catch((error) => {
     renderedCardPanelCache.delete(panelCacheKey);
     console.error(`Erro ao renderizar a carta ${entry.card.id} no álbum:`, error);
@@ -284,25 +280,50 @@ async function composeOwnedCard(entry: AlbumEntry, art: Buffer) {
     .toBuffer();
 }
 
-function createLockedCard() {
-  return sharp(Buffer.from(`
+async function composeLockedCard(card: Card, art: Buffer) {
+  const meta = getRarityMeta(card);
+  const mutedArt = await sharp(art)
+    .grayscale()
+    .blur(1.25)
+    .modulate({ brightness: 0.42, saturation: 0.15 })
+    .png()
+    .toBuffer();
+  const frame = Buffer.from(`
     <svg width="${CARD_WIDTH}" height="${CARD_HEIGHT}" xmlns="http://www.w3.org/2000/svg">
       <defs>
-        <linearGradient id="locked" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stop-color="#171b27"/><stop offset="0.5" stop-color="#090c14"/><stop offset="1" stop-color="#202432"/>
-        </linearGradient>
         <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
           <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#000" flood-opacity="0.72"/>
         </filter>
       </defs>
-      <rect x="8" y="6" width="260" height="378" rx="22" fill="url(#locked)" stroke="#4a5060" stroke-width="3" filter="url(#shadow)"/>
-      <rect x="20" y="18" width="236" height="344" rx="15" fill="#06080e" stroke="#282d3a" stroke-width="2"/>
-      <circle cx="138" cy="162" r="66" fill="#0e111a" stroke="#252a36" stroke-width="4"/>
-      <text x="138" y="194" fill="#606777" font-size="92" font-weight="900" font-family="Arial, sans-serif" text-anchor="middle">?</text>
-      <text x="138" y="326" fill="#7e8594" font-size="16" font-weight="800" font-family="Arial, sans-serif" text-anchor="middle">NÃO DESCOBERTA</text>
-      <text x="138" y="350" fill="#4f5562" font-size="12" font-family="Arial, sans-serif" text-anchor="middle">Continue dropando para revelar</text>
+      <rect x="8" y="6" width="260" height="378" rx="22" fill="#090c14" stroke="#596070" stroke-width="3" filter="url(#shadow)"/>
     </svg>
-  `)).png().toBuffer();
+  `);
+  const overlay = Buffer.from(`
+    <svg width="${CARD_WIDTH}" height="${CARD_HEIGHT}" xmlns="http://www.w3.org/2000/svg">
+      <rect x="30" y="12" width="216" height="360" rx="12" fill="#05070c" fill-opacity="0.38"/>
+      <rect x="22" y="318" width="232" height="56" rx="10" fill="#080b13" fill-opacity="0.94" stroke="#687080"/>
+      <text x="138" y="341" fill="#d5d8df" font-size="16" font-weight="800" font-family="Arial, sans-serif" text-anchor="middle">${escapeXml(truncate(card.name.toUpperCase(), 22))}</text>
+      <text x="138" y="361" fill="${meta.color}" fill-opacity="0.72" font-size="11" font-weight="800" font-family="Arial, sans-serif" text-anchor="middle">NÃO ADQUIRIDA • ${escapeXml(stripEmoji(meta.label).toUpperCase())}</text>
+      <circle cx="226" cy="38" r="21" fill="#080b13" fill-opacity="0.94" stroke="#aab0bc"/>
+      <text x="226" y="46" fill="#d5d8df" font-size="24" font-weight="900" font-family="Arial, sans-serif" text-anchor="middle">🔒</text>
+    </svg>
+  `);
+
+  return sharp({
+    create: {
+      width: CARD_WIDTH,
+      height: CARD_HEIGHT,
+      channels: 4,
+      background: { r: 0, g: 0, b: 0, alpha: 0 },
+    },
+  })
+    .composite([
+      { input: frame, left: 0, top: 0 },
+      { input: mutedArt, left: 30, top: 12 },
+      { input: overlay, left: 0, top: 0 },
+    ])
+    .png()
+    .toBuffer();
 }
 
 function createUnavailableCard(entry: AlbumEntry) {

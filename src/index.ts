@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { MessageFlags } from 'discord.js';
-import type { Interaction, Message } from 'discord.js';
+import type { GuildBasedChannel, Interaction, Message, SendableChannels } from 'discord.js';
 import { fetch as undiciFetch } from 'undici';
 import { promises as fs } from 'node:fs';
 import {
@@ -35,6 +35,7 @@ import {
   ButtonStyle,
   AttachmentBuilder,
   EmbedBuilder,
+  PermissionFlagsBits,
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
 } from 'discord.js';
@@ -110,10 +111,22 @@ interface Battle {
 }
 
 interface DropSession {
-  userId: string;
+  kind: 'personal' | 'automatic';
+  userId?: string;
   options: Card[];
   messageId: string;
   createdAt: number;
+  expiresAt?: number;
+}
+
+interface AutomaticDropSlot {
+  at: number;
+  completed: boolean;
+}
+
+interface AutomaticDropState {
+  date: string;
+  slots: AutomaticDropSlot[];
 }
 
 interface RepeatedCard {
@@ -125,6 +138,12 @@ const battles = new Map<string, Battle>();
 const BATTLE_TIMEOUT = 2 * 60 * 1000;
 const DAILY_FILE = './daily.json';
 let dailyClaims = new Map<string, string>();
+const AUTOMATIC_DROP_FILE = './auto-drops.json';
+const AUTOMATIC_DROP_LIFETIME_MS = 5 * 60 * 1000;
+const AUTOMATIC_DROP_RETRY_MS = 10 * 60 * 1000;
+let automaticDropState: AutomaticDropState | undefined;
+let automaticDropTimers: NodeJS.Timeout[] = [];
+let automaticDropRolloverTimer: NodeJS.Timeout | undefined;
 
 // cooldown e inventário
 const REPEAT_PAGE_SIZE = 10;
@@ -235,15 +254,15 @@ function getDailyRegularCards() {
   );
 }
 
-function drawDropCards(quantity: number): Card[] {
+function drawDropCards(quantity: number, ownedCardIds: ReadonlySet<string>): Card[] {
   const eventIsActive = getSaoPauloDateKey() === GUGUVERSARIO_EVENT_DATE;
   const eventCardDropped = eventIsActive && Math.random() < GUGUVERSARIO_DROP_CHANCE;
 
   if (!eventCardDropped || quantity < 1) {
-    return drawUniqueCards(quantity);
+    return drawUniqueCards(quantity, cardsPool, ownedCardIds);
   }
 
-  const cards = drawUniqueCards(quantity - 1);
+  const cards = drawUniqueCards(quantity - 1, cardsPool, ownedCardIds);
   const eventCardPosition = Math.floor(Math.random() * quantity);
   cards.splice(eventCardPosition, 0, GUGUVERSARIO_CARD);
   return cards;
@@ -264,14 +283,14 @@ async function loadDailyClaims() {
   }
 }
 
-  function getSaoPauloDateKey() {
+  function getSaoPauloDateKey(date = new Date()) {
     const dtf = new Intl.DateTimeFormat('en-CA', {
       timeZone: 'America/Sao_Paulo',
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
     });
-    return dtf.format(new Date()); // "YYYY-MM-DD"
+    return dtf.format(date); // "YYYY-MM-DD"
   }
 
   async function saveDailyClaims() {
@@ -282,6 +301,280 @@ async function loadDailyClaims() {
       console.error('Erro ao salvar daily:', err);
     }
   }
+
+function getTimeZoneOffsetMilliseconds(date: Date, timeZone: string) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const representedAsUtc = Date.UTC(
+    Number(values.year),
+    Number(values.month) - 1,
+    Number(values.day),
+    Number(values.hour),
+    Number(values.minute),
+    Number(values.second)
+  );
+  return representedAsUtc - date.getTime();
+}
+
+function getSaoPauloMidnight(dateKey: string) {
+  const [year, month, day] = dateKey.split('-').map(Number);
+  const localAsUtc = Date.UTC(year!, month! - 1, day!);
+  let instant = localAsUtc;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    instant = localAsUtc - getTimeZoneOffsetMilliseconds(
+      new Date(instant),
+      'America/Sao_Paulo'
+    );
+  }
+  return instant;
+}
+
+function getNextDateKey(dateKey: string) {
+  const [year, month, day] = dateKey.split('-').map(Number);
+  const nextDay = new Date(Date.UTC(year!, month! - 1, day! + 1));
+  return [
+    nextDay.getUTCFullYear(),
+    String(nextDay.getUTCMonth() + 1).padStart(2, '0'),
+    String(nextDay.getUTCDate()).padStart(2, '0'),
+  ].join('-');
+}
+
+function randomTimestamp(start: number, end: number) {
+  if (end <= start) return start;
+  return Math.floor(start + Math.random() * (end - start));
+}
+
+function createAutomaticDropState(date: string, now = Date.now()): AutomaticDropState {
+  const dayStart = getSaoPauloMidnight(date);
+  const dayEnd = getSaoPauloMidnight(getNextDateKey(date));
+  const start = Math.max(dayStart, now + 60_000);
+  const end = Math.max(start + 2_000, dayEnd - 60_000);
+  const middle = start + Math.floor((end - start) / 2);
+
+  return {
+    date,
+    slots: [
+      { at: randomTimestamp(start, middle), completed: false },
+      { at: randomTimestamp(Math.min(middle + 1, end), end), completed: false },
+    ],
+  };
+}
+
+function isAutomaticDropState(value: unknown): value is AutomaticDropState {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Partial<AutomaticDropState>;
+  return typeof candidate.date === 'string' &&
+    Array.isArray(candidate.slots) &&
+    candidate.slots.length === 2 &&
+    candidate.slots.every((slot) =>
+      typeof slot === 'object' && slot !== null &&
+      typeof (slot as AutomaticDropSlot).at === 'number' &&
+      typeof (slot as AutomaticDropSlot).completed === 'boolean'
+    );
+}
+
+async function loadAutomaticDropState() {
+  try {
+    const data = await fs.readFile(AUTOMATIC_DROP_FILE, 'utf8');
+    const parsed: unknown = JSON.parse(data);
+    if (isAutomaticDropState(parsed)) automaticDropState = parsed;
+  } catch (error) {
+    if (!isNodeError(error) || error.code !== 'ENOENT') {
+      console.error('Erro ao carregar agenda de drops automáticos:', error);
+    }
+  }
+}
+
+async function saveAutomaticDropState() {
+  if (!automaticDropState) return;
+  await writeJsonAtomically(AUTOMATIC_DROP_FILE, automaticDropState);
+}
+
+async function ensureAutomaticDropState() {
+  const today = getSaoPauloDateKey();
+  const now = Date.now();
+  if (!automaticDropState || automaticDropState.date !== today) {
+    automaticDropState = createAutomaticDropState(today, now);
+    await saveAutomaticDropState();
+    return;
+  }
+
+  const missedSlots = automaticDropState.slots.filter(
+    (slot) => !slot.completed && slot.at < now - 60_000
+  );
+  if (missedSlots.length === 0) return;
+
+  const end = getSaoPauloMidnight(getNextDateKey(today)) - 60_000;
+  const available = Math.max(missedSlots.length * 5_000, end - now - 60_000);
+  const segment = available / missedSlots.length;
+  missedSlots.forEach((slot, index) => {
+    const segmentStart = now + 60_000 + segment * index;
+    const segmentEnd = now + 60_000 + segment * (index + 1);
+    slot.at = randomTimestamp(segmentStart, segmentEnd);
+  });
+  await saveAutomaticDropState();
+}
+
+function drawAutomaticDropCards() {
+  const requiredRarities: Card['rarity'][] = ['lendario', 'supremo', 'mitico'];
+  const cards = requiredRarities.map((rarity) => {
+    const pool = cardsPool.filter((card) => card.rarity === rarity);
+    const card = drawUniqueCards(1, pool)[0];
+    if (!card) throw new Error(`Não há carta configurada para o drop ${rarity}.`);
+    return card;
+  });
+
+  for (let index = cards.length - 1; index > 0; index--) {
+    const target = Math.floor(Math.random() * (index + 1));
+    [cards[index], cards[target]] = [cards[target]!, cards[index]!];
+  }
+  return cards;
+}
+
+async function resolveAutomaticDropChannel(): Promise<SendableChannels | undefined> {
+  const configuredChannelId = process.env.AUTO_DROP_CHANNEL_ID?.trim();
+  if (configuredChannelId) {
+    const channel = await client.channels.fetch(configuredChannelId);
+    if (channel?.isSendable()) return channel;
+    console.error(`AUTO_DROP_CHANNEL_ID não aponta para um canal de texto: ${configuredChannelId}`);
+    return undefined;
+  }
+
+  for (const guild of client.guilds.cache.values()) {
+    const canUseChannel = (channel: GuildBasedChannel) =>
+      channel.isSendable() &&
+      !channel.isThread() &&
+      Boolean(channel.permissionsFor(client.user!)?.has([
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.AttachFiles,
+      ]));
+    const namedChannel = guild.channels.cache.find((channel) =>
+      canUseChannel(channel) &&
+      /drop|carta/i.test(channel.name)
+    );
+    if (namedChannel?.isSendable()) return namedChannel;
+    if (guild.systemChannel && canUseChannel(guild.systemChannel)) return guild.systemChannel;
+
+    const fallback = guild.channels.cache.find(canUseChannel);
+    if (fallback?.isSendable()) return fallback;
+  }
+
+  return undefined;
+}
+
+function buildDropButtons(sessionId: string, optionCount: number, disabled = false) {
+  const emojis = ['1️⃣', '2️⃣', '3️⃣'];
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    Array.from({ length: optionCount }, (_, index) =>
+      new ButtonBuilder()
+        .setCustomId(`card:${sessionId}:${index}`)
+        .setEmoji(disabled ? '🤍' : emojis[index] || '🎴')
+        .setLabel(disabled ? String(index + 1) : '.')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled)
+    )
+  );
+}
+
+function formatDropCardList(cards: Card[]) {
+  return cards
+    .map((card, index) => `\`${index + 1}.\` ${getRarityMeta(card).label} | **${card.name}**`)
+    .join('\n');
+}
+
+function automaticDropContent(cards: Card[], ending?: string) {
+  return `✨ **DROP ESPECIAL AUTOMÁTICO!** ✨\n\n${formatDropCardList(cards)}\n\n${
+    ending || 'A primeira pessoa a escolher leva a carta. Este drop expira em **5 minutos**!'
+  }`;
+}
+
+function scheduleAutomaticDropExpiration(sessionId: string, message: Message) {
+  setTimeout(() => {
+    const session = sessions.get(sessionId);
+    if (!session || session.kind !== 'automatic') return;
+    sessions.delete(sessionId);
+    void message.edit({
+      content: automaticDropContent(session.options, '⌛ O drop expirou sem nenhuma carta coletada.'),
+      components: [buildDropButtons(sessionId, session.options.length, true)],
+    }).catch((error) => console.error('Erro ao expirar drop automático:', error));
+  }, AUTOMATIC_DROP_LIFETIME_MS);
+}
+
+async function runAutomaticDrop(slotIndex: number) {
+  const state = automaticDropState;
+  const slot = state?.slots[slotIndex];
+  if (!state || !slot || slot.completed || state.date !== getSaoPauloDateKey()) return;
+
+  try {
+    const channel = await resolveAutomaticDropChannel();
+    if (!channel) throw new Error('Nenhum canal disponível para o drop automático.');
+
+    const options = drawAutomaticDropCards();
+    const sessionId = createSessionId();
+    const { attachment } = await createDropImage(options);
+    const message = await channel.send({
+      content: automaticDropContent(options),
+      components: [buildDropButtons(sessionId, options.length)],
+      files: [attachment],
+    });
+    const now = Date.now();
+    sessions.set(sessionId, {
+      kind: 'automatic',
+      options,
+      messageId: message.id,
+      createdAt: now,
+      expiresAt: now + AUTOMATIC_DROP_LIFETIME_MS,
+    });
+    scheduleAutomaticDropExpiration(sessionId, message);
+    slot.completed = true;
+    await saveAutomaticDropState().catch((error) => {
+      console.error('Drop enviado, mas não foi possível salvar a agenda:', error);
+    });
+    console.log(`Drop automático ${slotIndex + 1}/2 enviado no canal ${channel.id}.`);
+  } catch (error) {
+    console.error('Erro ao enviar drop automático; nova tentativa será feita:', error);
+    slot.at = Date.now() + AUTOMATIC_DROP_RETRY_MS;
+    await saveAutomaticDropState().catch((saveError) => {
+      console.error('Erro ao reagendar drop automático:', saveError);
+    });
+    await scheduleAutomaticDrops();
+  }
+}
+
+async function scheduleAutomaticDrops() {
+  automaticDropTimers.forEach(clearTimeout);
+  automaticDropTimers = [];
+  if (automaticDropRolloverTimer) clearTimeout(automaticDropRolloverTimer);
+
+  await ensureAutomaticDropState();
+  const state = automaticDropState!;
+  state.slots.forEach((slot, index) => {
+    if (slot.completed) return;
+    const delay = Math.max(1_000, slot.at - Date.now());
+    automaticDropTimers.push(setTimeout(() => void runAutomaticDrop(index), delay));
+    console.log(
+      `Drop automático ${index + 1}/2 agendado para ${new Date(slot.at).toLocaleString('pt-BR', {
+        timeZone: 'America/Sao_Paulo',
+      })}.`
+    );
+  });
+
+  const nextDay = getSaoPauloMidnight(getNextDateKey(state.date));
+  automaticDropRolloverTimer = setTimeout(
+    () => void scheduleAutomaticDrops(),
+    Math.max(1_000, nextDay - Date.now() + 1_000)
+  );
+}
 
 function matchesInventoryFilter(card: Card, filter: string) {
   switch (filter) {
@@ -594,6 +887,9 @@ function createSessionId() {
 
 client.once(Events.ClientReady, () => {
   console.log(`Logado como ${client.user?.tag} (ID: ${client.user?.id})`);
+  void scheduleAutomaticDrops().catch((error) => {
+    console.error('Erro ao iniciar agenda de drops automáticos:', error);
+  });
 });
 
 
@@ -788,31 +1084,13 @@ async function handleMessage(message: Message<true>) {
 
     try {
       // sorteia 3 cartas
-      const options = drawDropCards(3);
+      const ownedCardIds = new Set((inventory.get(userId) || []).map((card) => card.id));
+      const options = drawDropCards(3, ownedCardIds);
       const sessionId = createSessionId();
 
       const { attachment } = await createDropImage(options);
-      const cardList = options
-        .map((card, index) => `\`${index + 1}.\` ${getRarityMeta(card).label} | **${card.name}**`)
-        .join('\n');
-
-      const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-        new ButtonBuilder()
-          .setCustomId(`card:${sessionId}:0`)
-          .setEmoji('1️⃣')
-          .setLabel('.')
-          .setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
-          .setCustomId(`card:${sessionId}:1`)
-          .setEmoji('2️⃣')
-          .setLabel('.')
-          .setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
-          .setCustomId(`card:${sessionId}:2`)
-          .setEmoji('3️⃣')
-          .setLabel('.')
-          .setStyle(ButtonStyle.Secondary)
-      );
+      const cardList = formatDropCardList(options);
+      const row = buildDropButtons(sessionId, options.length);
 
       const reply = await message.reply({
         content: `🎴 <@${userId}> está dropando cartas\n\n${cardList}\n\nEscolha uma carta abaixo:`,
@@ -821,6 +1099,7 @@ async function handleMessage(message: Message<true>) {
       });
 
       sessions.set(sessionId, {
+        kind: 'personal',
         userId,
         options,
         messageId: reply.id,
@@ -872,11 +1151,11 @@ async function handleMessage(message: Message<true>) {
   if (roll < DAILY_EXODIA_CHANCE) {
     won = missingExodiaParts.length > 0
       ? missingExodiaParts[Math.floor(Math.random() * missingExodiaParts.length)]!
-      : drawUniqueCards(1, regularCards)[0];
+      : drawUniqueCards(1, regularCards, ownedCardIds)[0];
   } else if (roll < DAILY_EXODIA_CHANCE + DAILY_JACKPOT_CHANCE) {
     won = jackpotCard;
   } else {
-    won = drawUniqueCards(1, regularCards)[0];
+    won = drawUniqueCards(1, regularCards, ownedCardIds)[0];
   }
 
   // adiciona direto no inventário
@@ -951,6 +1230,10 @@ async function handleMessage(message: Message<true>) {
       '→ `as`\n' +
       'Dropa uma leva de 3 cartas.\n\n' +
 
+      '✨ **Drop especial automático**\n' +
+      'Duas vezes ao dia, o bot oferece uma carta lendária, uma suprema e uma mítica.\n' +
+      'A primeira escolha encerra o drop inteiro; sem coleta, ele expira em 5 minutos.\n\n' +
+
       '📦 **Inventário**\n' +
       '→ `!inv`\n' +
       'Mostra todas as suas cartas com paginação.\n\n' +
@@ -969,17 +1252,17 @@ async function handleMessage(message: Message<true>) {
 
       '⚡ **Fusões**\n' +
       '→ `!fusao exodia`\n' +
-      'Consome as cinco partes e invoca o Exodia.\n\n' +
+      'Requer as cinco partes, preserva todas elas e invoca o Exodia.\n\n' +
       '→ `!fusao charmander` ou `!fusao charmeleon`\n' +
-      'Evolui três cópias pela linha do Charizard.\n\n' +
+      'Requer três cópias pela linha do Charizard e preserva todas elas.\n\n' +
       '→ `!fusao gastly` ou `!fusao haunter`\n' +
-      'Evolui três cópias pela linha do Gengar.\n\n' +
+      'Requer três cópias pela linha do Gengar e preserva todas elas.\n\n' +
 
       '→ `!fusao monkeys`\n' +
-      'Consome os dez Monkeys diferentes e entrega uma parte aleatória do Exodia.\n\n' +
+      'Requer os dez Monkeys, preserva todos e entrega uma parte aleatória do Exodia.\n\n' +
 
       '→ `!fusao times`\n' +
-      'Consome os nove Times diferentes e entrega Charmeleon ou Haunter.\n\n' +
+      'Requer os nove Times, preserva todos e entrega Charmeleon ou Haunter.\n\n' +
 
       '🔁 **Cartas Repetidas**\n' +
       '→ `!repetidas`\n' +
@@ -1041,7 +1324,7 @@ async function handleMessage(message: Message<true>) {
       if (!saved) {
         inventory.set(userId, previousInventory);
         await message.reply(
-          'A fusão falhou ao salvar o inventário. Nenhuma carta foi consumida; tente novamente.'
+          'A fusão falhou ao salvar o inventário. Seu inventário não foi alterado; tente novamente.'
         );
         return;
       }
@@ -1335,8 +1618,17 @@ async function handleInteraction(interaction: Interaction) {
     return;
   }
 
-  // só o dono do drop pode clicar
-  if (interaction.user.id !== session.userId) {
+  if (session.expiresAt !== undefined && Date.now() >= session.expiresAt) {
+    sessions.delete(sessionId);
+    await interaction.reply({
+      content: 'Esse drop já expirou.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  // Drops pessoais continuam exclusivos; o automático é aberto ao servidor.
+  if (session.kind === 'personal' && interaction.user.id !== session.userId) {
     await interaction.reply({
       content: 'Tá tentano roubar carta do zótro safado? Pode não, pai.',
       flags: MessageFlags.Ephemeral,
@@ -1355,31 +1647,51 @@ async function handleInteraction(interaction: Interaction) {
     return;
   }
 
-  const userInventory = inventory.get(session.userId) || [];
-  userInventory.push(chosen);
-  inventory.set(session.userId, userInventory);
-
-  await saveInventory();
+  // A remoção síncrona garante que dois cliques simultâneos não ganhem cartas.
   sessions.delete(sessionId);
+  const claimUserId = session.kind === 'automatic' ? interaction.user.id : session.userId!;
+  if (session.kind === 'automatic') await interaction.deferUpdate();
 
-  // desabilita botões
-  try {
-    const disabledRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
-      session.options.map((_, buttonIndex) =>
-        new ButtonBuilder()
-          .setCustomId(`card:${sessionId}:${buttonIndex}`)
-          .setEmoji('🤍')
-          .setLabel(String(buttonIndex + 1))
-          .setStyle(ButtonStyle.Secondary)
-          .setDisabled(true)
-      )
-    );
-
-    await interaction.message.edit({ components: [disabledRow] });
-  } catch (e) {
-    console.error('Erro ao desabilitar botões:', e);
+  const previousInventory = inventory.get(claimUserId) || [];
+  const userInventory = [...previousInventory, chosen];
+  inventory.set(claimUserId, userInventory);
+  const saved = await saveInventory();
+  if (!saved) {
+    inventory.set(claimUserId, previousInventory);
+    if (session.expiresAt === undefined || Date.now() < session.expiresAt) {
+      sessions.set(sessionId, session);
+    }
+    const failureMessage = 'Não consegui salvar essa carta. O drop continua disponível; tente novamente.';
+    if (session.kind === 'automatic') {
+      await interaction.followUp({ content: failureMessage, flags: MessageFlags.Ephemeral });
+    } else {
+      await interaction.reply({ content: failureMessage, flags: MessageFlags.Ephemeral });
+    }
+    return;
   }
 
+  // desabilita botões
+  const disabledRow = buildDropButtons(sessionId, session.options.length, true);
+  if (session.kind === 'automatic') {
+    await interaction.editReply({
+      content: automaticDropContent(
+        session.options,
+        `🎉 <@${claimUserId}> coletou **${chosen.name}**. O drop foi encerrado.`
+      ),
+      components: [disabledRow],
+    });
+    await interaction.followUp({
+      content: `Você coletou **${chosen.name}**! Agora tem **${userInventory.length}** carta(s).`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  try {
+    await interaction.message.edit({ components: [disabledRow] });
+  } catch (error) {
+    console.error('Erro ao desabilitar botões:', error);
+  }
   await interaction.reply({
     content: `Você escolheu: **${chosen.name}** 🎉\nAgora você tem **${
       userInventory.length
@@ -1411,4 +1723,5 @@ if (!token) {
 
 await loadInventory();
 await loadDailyClaims();
+await loadAutomaticDropState();
 await client.login(token);
